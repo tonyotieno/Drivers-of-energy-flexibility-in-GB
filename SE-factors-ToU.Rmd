@@ -1,0 +1,691 @@
+---
+title: "SE-factors-ToU"
+output: html_document
+date: "2025-04-30"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+#### Importing libraries
+
+```{r}
+library(tidyverse)
+library(lubridate)
+library(cluster)
+library(factoextra)
+library(mclust)
+library(ggplot2)
+library(dplyr)
+```
+
+#### Read in electricity meter readings
+
+```{r}
+elec <- read.csv("C:/Users/pc/Desktop/UCL/built_environment/Data/7591elec/7591elec/csv/edrp_elec.csv")
+```
+
+#### Read in household metadata
+
+```{r}
+metadata = read.csv("C:/Users/pc/Desktop/UCL/built_environment/Data/7591elec/7591elec/csv/elec_metadata.csv")
+```
+
+#### Read in household geography data
+
+```{r}
+geography = read.csv("C:/Users/pc/Desktop/UCL/built_environment/Data/7591elec/7591elec/csv/elec_geography.csv")
+```
+
+#### Filter geography to get only households supplied by SSE
+
+```{r}
+SSE <- geography[geography$gspGroup %in% c("_H", "_P"), ]
+```
+
+#### Check how many households covered by SSE were on ToU tarrifs
+
+```{r}
+SSE_ToU <- SSE[SSE$Elec_Tout == 1, ]
+```
+
+#### Filter time series consumption data to get only SSE
+
+```{r}
+# Subset third_df to only rows where ID is in df_subset
+SSE_elec <- elec[elec$ANON_ID %in% SSE$anonID, ]
+```
+
+```{r}
+SSE_elec <-  read.csv("C:/Users/pc/Desktop/UCL/built_environment/Data/7591elec/7591elec/csv/SSE_elec.csv")
+
+```
+
+```{r}
+tail(SSE_elec)
+```
+
+#### Creating time columns from raw timestamps
+
+```{r}
+library(data.table)
+library(lubridate)
+
+elec_table <- as.data.table(SSE_elec)
+
+# Step 1: Parse the timestamp into POSIXct
+# "%d%b%y:%H:%M:%S" matches the format "15FEB08:12:30:00"
+elec_table[, datetime := as.POSIXct(ADVANCEDATETIME, format = "%d%b%y:%H:%M:%S", tz = "GMT")]
+
+# Step 2: Create datetime features
+elec_table[, `:=`(
+  year = year(datetime),
+  month = month(datetime),
+  day = day(datetime),
+  hour = hour(datetime),
+  minute = minute(datetime)
+)]
+
+# Step 3: Define the hour-ending value
+# If minute is 30, add 1 to the hour
+elec_table[, hour_ending := hour + ifelse(minute == 30, 1, 0)]
+elec_table[hour_ending == 24, hour_ending := 0]  # wrap around midnight
+
+```
+
+```{r}
+# Step 4: Aggregate to hourly by household and hour
+hourly_dt <- elec_table[, .(kwh_hour = sum(ELECKWH)), by = .(ANON_ID, datetime, year, month, day, hour_ending)]
+
+# Final output
+head(hourly_dt)
+```
+
+#### Joining the ToU flag from geography dataset
+
+```{r}
+# Join df1 and df2 by the "ID" column
+elec_ToU <- merge(hourly_dt, geography[, c("anonID", "Elec_Tout")],  
+                  by.x = "ANON_ID",
+                  by.y = "anonID",
+                  all.x = TRUE)
+```
+
+```{r}
+head(elec_ToU)
+```
+
+#### Checking coverage summaries
+
+```{r}
+elec_ToU_monthly <- elec_ToU %>% group_by(month) %>% summarise(total = n())%>% spread(month, total)
+elec_ToU_daily <- elec_ToU %>% group_by(day) %>% summarise(total = n())%>% spread(day, total)
+elec_ToU_hourly <- elec_ToU %>% group_by(hour_ending) %>% summarise(total = n())%>% spread(hour_ending, total)
+
+```
+
+#### Slice to get data for certain year
+
+```{r}
+elec_ToU_2009 <- elec_ToU[elec_ToU$year == 2009, ]
+elec_ToU_2010 <- elec_ToU[elec_ToU$year == 2010, ]
+```
+
+## DAILY LOAD PROFILE ANALYSIS
+
+A wide format dataframe is created with average hourly consumption across the whole year grouped by households.
+
+```{r}
+elec_ToU_2009_Wide<-elec_ToU_2009 %>%
+  group_by(ANON_ID,hour_ending) %>%
+  summarise(mean_hourly_kWh = mean(kwh_hour)*2)%>% # the mean calculates half hourly kWh, when grouping by hour we muliply by teo to get mean hourly concumption
+spread(hour_ending,mean_hourly_kWh) #creates a feature for every Hour, where entries are mean_Wh
+```
+
+#### Feature scaling - Normalization
+
+Row-wise (household-level) standardization is used to scale the consumption values to ensure large consumers do not dominate the clustering process
+
+```{r}
+# Assume df is your original dataframe with anon_ID in column 1 and hourly data in columns 2 to 25
+
+# Step 1: Extract anon_ID
+anon_IDs <- elec_ToU_2009_Wide$ANON_ID
+
+# Step 2: Normalize row-wise (per household)
+normalized_matrix <- t(apply(elec_ToU_2009_Wide[, 2:25], 1, function(x) (x - min(x)) / (max(x) - min(x))))
+
+# Step 3: Convert matrix back to data.frame and add back anon_ID
+normalized_elec_ToU_2009_Wide <- as.data.frame(normalized_matrix)
+normalized_elec_ToU_2009_Wide$ANON_ID <- anon_IDs
+
+# Step 4: Reorder columns
+normalized_elec_ToU_2009_Wide <- normalized_elec_ToU_2009_Wide[, c(ncol(normalized_elec_ToU_2009_Wide), 1:(ncol(normalized_elec_ToU_2009_Wide)-1))]
+
+```
+
+### K-mean clustering
+
+Check for remove null values first
+
+```{r}
+sum(is.na(normalized_elec_ToU_2009_Wide[, 2:25]))
+sum(is.nan(as.matrix(normalized_elec_ToU_2009_Wide[, 2:25])))
+sum(is.infinite(as.matrix(normalized_elec_ToU_2009_Wide[, 2:25])))
+
+```
+
+```{r}
+normalized_clean <- normalized_elec_ToU_2009_Wide[complete.cases(normalized_elec_ToU_2009_Wide[, 2:25]), ]
+elec_ToU_2009_Wide_clean <- elec_ToU_2009_Wide[complete.cases(elec_ToU_2009_Wide[, 2:25]), ]
+```
+
+#### Optimal number of clusters
+
+```{r}
+fviz_nbclust(normalized_clean[,2:25], kmeans, method = "wss")
+```
+
+#### Silhouette score
+
+```{r}
+fviz_nbclust(normalized_clean [,2:25], kmeans, method = "silhouette")
+```
+
+```{r}
+kclust <- kmeans(elec_ToU_2009_Wide_clean [,2:25],2)
+kclust$size
+```
+
+```{r}
+kclust2 <- kmeans(normalized_clean [,2:25],3)
+kclust2$size
+```
+
+#### Combining to long format before plotting
+
+```{r}
+elec_ToU_2009_Long <- cbind(elec_ToU_2009_Wide_clean, cluster = kclust $cluster)
+elec_ToU_2009_Long <- gather(elec_ToU_2009_Long,"hour","kWh",2:25)
+```
+
+```{r}
+head(elec_ToU_2009_Long)
+```
+
+```{r}
+elec_ToU_2009_Long$hour<-as.integer(elec_ToU_2009_Long$hour)
+elec_ToU_2009_Long$cluster<-as.integer(elec_ToU_2009_Long$cluster)
+```
+
+#### Plotting Clusters for absolute consumption
+
+```{r}
+elec_ToU_2009_sum <- elec_ToU_2009_Long %>% group_by(cluster,hour) %>% summarise(mean_kwh = mean(kWh))
+ggplot(elec_ToU_2009_sum)+
+  geom_line(aes(x=hour,y=mean_kwh,group=cluster,col=as.factor(cluster)))+
+  labs(title ="K-means clusters for absolute consumption", x = "Hour of day", y = "Mean hourly kWh of electricity")+
+  theme_bw()+
+  theme(legend.title=element_blank())
+```
+
+## Checking cluster membership to see if ToU users are classified together
+
+```{r}
+# Merge and keep only ToU from geography
+cluster_long <- merge(
+  elec_ToU_2009_Long,
+  geography[, c("anonID", "Elec_Tout")],
+  by.x = "ANON_ID",
+  by.y = "anonID",
+  all.x = TRUE
+)
+head(cluster_long)
+
+```
+
+```{r}
+cluster_long_sum <- cluster_long[c("ANON_ID", "cluster","Elec_Tout")]
+cluster_long_sum <- cluster_long_sum %>% group_by(ANON_ID,cluster,Elec_Tout) %>% summarise(Elec_Tout = mean(Elec_Tout))
+```
+
+```{r}
+head(cluster_long_sum)
+```
+
+```{r}
+head(cluster_long)
+```
+
+```{r}
+# Create a contingency table
+cont_table <- table(cluster_long_sum$cluster, cluster_long_sum$Elec_Tout)
+# Convert the table to a data frame for ggplot
+heatmap_data <- as.data.frame(cont_table)
+colnames(heatmap_data) <- c("Cluster", "Elec_Tout", "Count")
+
+# Create the heatmap
+ggplot(heatmap_data, aes(x = Elec_Tout, y = Cluster, fill = Count)) +
+  geom_tile(color = "white") +
+  geom_text(aes(label = Count), color = "black") +
+  scale_fill_gradient(low = "#fcfafa", high = "#f7bcbc") +
+  labs(title = "Heatmap of Cluster vs Elec_Tout",
+       x = "Elec_Tout",
+       y = "Cluster",
+       fill = "Count") +
+  theme_minimal() +
+  theme(axis.text = element_text(size = 12),
+        axis.title = element_text(size = 14),
+        plot.title = element_text(size = 16, hjust = 0.5))
+
+```
+
+#### Plotting Clusters for normalized consumption
+
+```{r}
+normalized_2009_Long <- cbind(normalized_clean, cluster = kclust2$cluster)
+normalized_2009_Long <- gather(normalized_2009_Long,"hour","kWh",2:25)
+normalized_2009_Long$hour<-as.integer(normalized_2009_Long$hour)
+normalized_2009_Long$cluster<-as.integer(normalized_2009_Long$cluster)
+
+normalized_2009_sum <- normalized_2009_Long %>% group_by(cluster,hour) %>% summarise(mean_kwh = median(kWh))
+
+ggplot(normalized_2009_sum)+
+  geom_line(aes(x=hour,y=mean_kwh,group=cluster,col=as.factor(cluster)))+
+  labs(title ="K-means clusters for normalized consumption-ToU and non-ToU consumers", x = "Hour of day", y = "Mean normalized hourly kWh of electricity")+
+  theme_bw()+
+  theme(legend.title=element_blank())
+```
+
+#### Plot heat map of normalized consumption clusters vs ToU class
+
+```{r}
+# Merge and keep only ToU from geography
+normaized_cluster_long <- merge(
+  normalized_2009_Long,
+  geography[, c("anonID", "Elec_Tout")],
+  by.x = "ANON_ID",
+  by.y = "anonID",
+  all.x = TRUE
+)
+
+normaized_cluster_long_sum <- normaized_cluster_long %>% group_by(ANON_ID,cluster,Elec_Tout) %>% summarise(Elec_Tout = mean(Elec_Tout))
+
+# Create a contingency table
+cont_table2 <- table(normaized_cluster_long_sum$cluster, normaized_cluster_long_sum$Elec_Tout)
+# Convert the table to a data frame for ggplot
+heatmap_data2 <- as.data.frame(cont_table2)
+colnames(heatmap_data2) <- c("Cluster", "Elec_Tout", "Count")
+
+# Create the heatmap
+ggplot(heatmap_data2, aes(x = Elec_Tout, y = Cluster, fill = Count)) +
+  geom_tile(color = "white") +
+  geom_text(aes(label = Count), color = "black") +
+  scale_fill_gradient(low = "#fcfafa", high = "#f7bcbc") +
+  labs(title = "Heatmap of Cluster vs Elec_Tout",
+       x = "Elec_Tout",
+       y = "Cluster",
+       fill = "Count") +
+  theme_minimal() +
+  theme(axis.text = element_text(size = 12),
+        axis.title = element_text(size = 14),
+        plot.title = element_text(size = 16, hjust = 0.5))
+```
+
+### PLOTTING TOU vs non-TOU
+
+```{r}
+# Step 1: Merge your electricity consumption data with geography data
+merged_data <- merge(normalized_clean,
+  geography[, c("anonID", "Elec_Tout")],
+  by.x = "ANON_ID",
+  by.y = "anonID",
+  all.x = TRUE)
+
+# Step 2: Create subsets based on ElecTout values
+elec_tout_1 <- subset(merged_data, Elec_Tout == 1)
+elec_tout_0 <- subset(merged_data, Elec_Tout == 0)
+
+# Step 3: Calculate hourly averages for each group
+# Using column names 1 through 24 as specified
+hourly_cols <- as.character(1:24)  # Convert numbers to character for column selection
+
+# Calculate means for ElecTout = 1
+avg_tout_1 <- colMeans(elec_tout_1[, 2:(ncol(elec_tout_1) - 1)], na.rm = TRUE)
+
+# Calculate means for ElecTout = 0
+avg_tout_0 <- colMeans(elec_tout_0[, 2:(ncol(elec_tout_0) - 1)], na.rm = TRUE)
+
+# Step 4: Prepare data for plotting
+plot_data <- data.frame(
+  hour = 1:24,
+  ElecTout_1 = avg_tout_1,
+  ElecTout_0 = avg_tout_0
+)
+
+# Convert to long format for ggplot
+library(tidyr)
+plot_data_long <- pivot_longer(plot_data, 
+                              cols = c(ElecTout_1, ElecTout_0),
+                              names_to = "group", 
+                              values_to = "consumption")
+
+# Step 5: Create the plot
+library(ggplot2)
+ggplot(plot_data_long, aes(x = hour, y = consumption, color = group, group = group)) +
+  geom_line(size = 1.2) +
+  geom_point(size = 2) +
+  scale_color_manual(values = c("ElecTout_0" = "blue", "ElecTout_1" = "red"),
+                     labels = c("ElecTout_0" = "Non-ToU", 
+                                "ElecTout_1" = "ToU")) +
+  labs(title = "Average Hourly Electricity Consumption by tariff type - 2009",
+       x = "Hour of Day",
+       y = "Average Consumption",
+       color = "Tariff Type") +
+  theme_minimal() +
+  scale_x_continuous(breaks = 1:24) +
+  theme(legend.position = "bottom",
+        panel.grid.minor = element_blank())
+```
+
+### END TO END normalized analysis of isolated ToU consumers
+
+```{r}
+#OPTIMAL CLUSTER NUMBERS
+fviz_nbclust(elec_tout_1 [,2:25], kmeans, method = "silhouette")
+```
+
+```{r}
+kclust4 <- kmeans(elec_tout_1 [,2:25],3)
+normalized_tou1<- cbind(elec_tout_1, cluster = kclust4$cluster)
+normalized_tou1 <- gather(normalized_tou1,"hour","kWh",2:25)
+normalized_tou1$hour<-as.integer(normalized_tou1$hour)
+normalized_tou1$cluster<-as.integer(normalized_tou1$cluster)
+
+normalized_tou1_sum <- normalized_tou1 %>% group_by(cluster,hour) %>% summarise(mean_kwh = mean(kWh))
+#add 'month' in your group_by and see what happens!
+ggplot(normalized_tou1_sum)+
+  geom_line(aes(x=hour,y=mean_kwh,group=cluster,col=as.factor(cluster)))+
+  labs(title ="K-means clusters for normalized consumption - ToU consumers only", x = "Hour of day", y = "Mean normalized hourly kWh of electricity")+
+  theme_bw()+
+  theme(legend.title=element_blank())
+```
+
+### Gaussian mixture moodels
+
+```{r}
+gmm = Mclust(elec_tout_1 [,2:25])
+
+# optimal selected model
+gmm$modelName #the algorithm tried several models - chose the one with the lowest 
+#Bayesian information criterion (BIC): metric that measures the relative 
+#prediction errors of different models
+
+# optimal number of clusters
+gmm$G
+summary(gmm$BIC)#models with the smallest BIC are chosen
+```
+
+```{r}
+plot(gmm$BIC)
+
+```
+
+```{r}
+# probability for an observation to be in a given cluster
+head(gmm$z)
+# get probabilities, means, variances
+#summary(gmm, parameters = TRUE)
+
+#Compare amount of the data within each cluster
+
+#table(elec_tout_1$ANON_ID, gmm$classification)
+```
+
+```{r}
+#create plots, like we did for k-means:
+
+df_gmm <- cbind(elec_tout_1, cluster = gmm$classification)
+df_long2 <- gather(df_gmm,"hour","kWh",2:25)
+
+df_long2$hour<-as.integer(df_long2$hour)
+df_long2$cluster <- as.factor(df_long2$cluster)
+
+df_long_sum2 <- df_long2 %>% group_by(cluster,hour) %>% summarise(mean_kwh = mean(kWh))
+ggplot(df_long_sum2)+
+  geom_line(aes(x=hour,y=mean_kwh,group=cluster,col=as.factor(cluster)))+
+  labs(title ="Gaussian Mixture clusters - ToU consumers only", x = "Time (Hour)", y = "Mean Wh of electricity")+
+  theme_bw()+
+  theme(legend.title=element_blank())
+```
+
+#### GMM clustering of entire dataset
+
+```{r}
+gmm2 = Mclust(normalized_clean [,2:25])
+
+# optimal selected model
+gmm2$modelName #the algorithm tried several models - chose the one with the lowest 
+#Bayesian information criterion (BIC): metric that measures the relative 
+#prediction errors of different models
+
+# optimal number of clusters
+gmm2$G
+summary(gmm2$BIC)
+```
+
+```{r}
+df_gmm2 <- cbind(elec_ToU_2009_Wide_clean, cluster = gmm2$classification)
+df_long3 <- gather(df_gmm2,"hour","kWh",2:25)
+
+df_long3$hour<-as.integer(df_long3$hour)
+df_long3$cluster <- as.factor(df_long3$cluster)
+
+df_long_sum3 <- df_long3 %>% group_by(cluster,hour) %>% summarise(mean_kwh = mean(kWh))
+ggplot(df_long_sum3)+
+  geom_line(aes(x=hour,y=mean_kwh,group=cluster,col=as.factor(cluster)))+
+  labs(title ="Gaussian Mixture clusters - ToU and non-ToU consumers combined", x = "Time (Hour)", y = "Mean Wh of electricity")+
+  theme_bw()+
+  theme(legend.title=element_blank())
+```
+
+#### Plot heat map of normalized consumption GMM clusters vs ToU class
+
+```{r}
+# Merge and keep only ToU from geography
+normaized_gnn_long <- merge(
+  df_gmm2,
+  geography[, c("anonID", "Elec_Tout")],
+  by.x = "ANON_ID",
+  by.y = "anonID",
+  all.x = TRUE
+)
+
+normaized_gnn_long_sum <- normaized_gnn_long %>% group_by(ANON_ID,cluster,Elec_Tout) %>% summarise(Elec_Tout = mean(Elec_Tout))
+
+# Create a contingency table
+cont_table3 <- table(normaized_gnn_long_sum$cluster, normaized_gnn_long_sum$Elec_Tout)
+# Convert the table to a data frame for ggplot
+heatmap_data3 <- as.data.frame(cont_table3)
+colnames(heatmap_data3) <- c("Cluster", "Elec_Tout", "Count")
+
+# Create the heatmap
+ggplot(heatmap_data3, aes(x = Elec_Tout, y = Cluster, fill = Count)) +
+  geom_tile(color = "white") +
+  geom_text(aes(label = Count), color = "black") +
+  scale_fill_gradient(low = "#fcfafa", high = "#f7bcbc") +
+  labs(title = "Heatmap of GNN Cluster vs Time of use tariff",
+       x = "Elec_Tout",
+       y = "Cluster",
+       fill = "Count") +
+  theme_minimal() +
+  theme(axis.text = element_text(size = 12),
+        axis.title = element_text(size = 14),
+        plot.title = element_text(size = 16, hjust = 0.5))
+
+
+```
+
+#### Analyzing ToU/Non-ToU Distribution Within Clusters and Statistical Significance
+
+```{r}
+# Assuming you have:
+# - cluster_results: a dataframe with columns for anon_ID and assigned cluster
+# - user_data: a dataframe with columns for anon_ID and ToU status (1 = ToU, 0 = non-ToU)
+
+# Merge cluster assignments with user tariff information
+analysis_df <- normaized_gnn_long
+
+# Overall population distribution
+total_users <- nrow(analysis_df)
+tou_overall_pct <- mean(analysis_df$Elec_Tout) * 100
+nontou_overall_pct <- (1 - mean(analysis_df$Elec_Tout)) * 100
+
+# Create a summary table for each cluster
+cluster_summary <- analysis_df %>%
+  group_by(cluster) %>%
+  summarise(
+    total_count = n(),
+    tou_count = sum(Elec_Tout == 1),
+    nontou_count = sum(Elec_Tout == 0),
+    tou_pct = tou_count / total_count * 100,
+    nontou_pct = nontou_count / total_count * 100,
+    cluster_size_pct = total_count / total_users * 100
+  )
+
+# View the summary
+print(cluster_summary)
+```
+
+#### Perform Chi-Square Test for Overall Association
+
+```{r}
+# Create a contingency table of cluster by ToU status
+contingency_table <- table(analysis_df$cluster, analysis_df$Elec_Tout)
+
+# Chi-square test to check overall association
+chi_result <- chisq.test(contingency_table)
+print(chi_result)
+
+# If p-value < 0.05, there is a significant association between clusters and ToU status
+```
+
+#### Calculate Standardized Residuals for Each Cell
+
+```{r}
+# Extract standardized residuals from chi-square test
+std_residuals <- chi_result$stdres
+
+# Create a dataframe of standardized residuals
+residual_df <- as.data.frame(std_residuals)
+colnames(residual_df) <- c("Non-ToU", "ToU")
+residual_df$cluster <- rownames(residual_df)
+
+# Values > 1.96 or < -1.96 are significant at p < 0.05
+# Values > 2.58 or < -2.58 are significant at p < 0.01
+```
+
+#### Bar chart with ToU per cluster
+
+```{r}
+# Create a bar chart showing ToU percentage by cluster
+ggplot(cluster_summary, aes(x = factor(cluster), y = tou_pct)) +
+  geom_bar(stat = "identity", fill = "steelblue") +
+  geom_hline(yintercept = tou_overall_pct, linetype = "dashed", color = "red") +
+  geom_text(aes(label = sprintf("%.1f%%", tou_pct)), vjust = -0.5) +
+  labs(
+    title = "Percentage of ToU Users in Each Cluster",
+    subtitle = paste0("Red line indicates overall ToU percentage (", round(tou_overall_pct, 1), "%)"),
+    x = "Cluster",
+    y = "Percentage of ToU Users"
+  ) +
+  theme_minimal()
+
+```
+
+#### Compare GMM clustering with k-means for validation:
+
+```{r}
+# Adjusted Rand Index to compare similarity of clusterings
+library(fossil)
+adj_rand <- adj.rand.index(gmm2$classification, kclust2$cluster)
+print(paste("Adjusted Rand Index between GMM and K-means:", adj_rand))
+# Values closer to 1 indicate similar clusterings
+```
+
+```{r}
+names(geography)
+```
+
+### MULTINOMIAL LOGISTIC REGRESSION
+
+```{r}
+gnn_combined <- merge(normaized_gnn_long_sum,
+  geography[, c("anonID","ACORN_Category", "ACORN_Group","ACORN_Description")],
+  by.x = "ANON_ID",
+  by.y = "anonID",
+  all.x = TRUE)
+head(gnn_combined)
+```
+
+```{r}
+kmeans_combined <- merge(normaized_cluster_long_sum,
+  geography[, c("anonID","ACORN_Category", "ACORN_Group","ACORN_Description")],
+  by.x = "ANON_ID",
+  by.y = "anonID",
+  all.x = TRUE)
+head(kmeans_combined)
+```
+
+#### Decoding ACORN Categories and Groups
+
+```{r}
+gnn_combined$ACORN_Category <- recode_factor(gnn_combined$ACORN_Category , "1" = "Wealthy Achievers","2"="Urban Prosperity","3"="Comfortably Off", "4"="Moderate Means", "5"="Hard-Pressed")
+
+gnn_combined$ACORN_Group <- recode_factor(gnn_combined$ACORN_Group , "A" = "Wealthy Executives","B"="Affluent Greys","C"=" Flourishing Families", "D"="Prosperous Professionals", "E"="Educated Urbanites", "F" = "Aspiring Singles","G"="Starting Out","H"="Secure Families", "I"="Settled Suburbia", "J"="Prudent Pensioners", "K" = "Asian Communities","L"="Post-Industrial Families","M"="Blue-collar Roots", "N"="Struggling Families", "O"="Burdened Singles", "P" = "High-Rise Hardship","Q"="Inner City Adversity")
+
+kmeans_combined$ACORN_Category <- recode_factor(kmeans_combined$ACORN_Category , "1" = "Wealthy Achievers","2"="Urban Prosperity","3"="Comfortably Off", "4"="Moderate Means", "5"="Hard-Pressed")
+
+kmeans_combined$ACORN_Group <- recode_factor(kmeans_combined$ACORN_Group ,"A" = "Wealthy Executives","B"="Affluent Greys","C"=" Flourishing Families", "D"="Prosperous Professionals", "E"="Educated Urbanites", "F" = "Aspiring Singles","G"="Starting Out","H"="Secure Families", "I"="Settled Suburbia", "J"="Prudent Pensioners", "K" = "Asian Communities","L"="Post-Industrial Families","M"="Blue-collar Roots", "N"="Struggling Families", "O"="Burdened Singles", "P" = "High-Rise Hardship","Q"="Inner City Adversity")
+```
+
+#### Visualize sociodemographic distributions
+
+```{r}
+category_plot<-ggplot(gnn_combined, aes(x=ACORN_Category))+
+  geom_bar(stat="count", width=0.7, fill="steelblue")
+category_plot
+```
+
+```{r}
+group_plot<-ggplot(gnn_combined, aes(x=ACORN_Group))+
+  geom_bar(stat="count", width=0.7, fill="steelblue") +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+group_plot
+```
+
+```{r}
+kmeans_combined$Elec_Tout<- recode_factor(kmeans_combined$Elec_Tout , "1" = "ToU", "0" = "non-ToU")
+head(kmeans_combined)
+```
+
+### Explicitly set reference categorical vairable before mulitnomial logistic regression
+
+```{r}
+# To explicitly set reference levels
+kmeans_combined$cluster <- relevel(factor(kmeans_combined$cluster), ref = "1")  # If you want cluster 1 as reference
+kmeans_combined$ACORN_Category<- relevel(factor(kmeans_combined$ACORN_Category), ref = "Wealthy Achievers")  # If you want category A as reference
+kmeans_combined$ACORN_Group <- relevel(factor(kmeans_combined$ACORN_Group), ref = "Wealthy Executives")  # If you want category A as reference
+```
+
+```{r}
+library(nnet)
+multinom1 <- multinom(cluster ~ Elec_Tout + ACORN_Category + ACORN_Group, 
+                  data = kmeans_combined)
+```
+
+```{r}
+library(sjPlot)
+tab_model(multinom1)
+```
